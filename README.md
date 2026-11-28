@@ -109,6 +109,21 @@ curl -X DELETE https://hoster-iwfv.onrender.com/models/my-support-bot-v1 \
 
 **Proven, for real, against an actual adapter:** the LoRA→GGUF conversion path for `Qwen/Qwen2.5-7B-Instruct` was tested end-to-end against a real registered fine-tune (28 transformer layers, rank 16, standard q/k/v/o attention target modules) and produced a valid, correctly-shaped GGUF LoRA file. That's the part of this whole idea that was most likely to simply not work — it does. What's not yet verified in a real environment: `llama-cpp-python`'s exact runtime API for loading that converted LoRA alongside its base model (the parameter name is `lora_path`, from stable library documentation, but hasn't been freshly confirmed the way the conversion itself was) — that confirmation happens naturally the first time the preparation pipeline actually runs inside a GitHub Actions worker, which has normal internet access this sandbox doesn't.
 
+## Phase 3B — the real preparation pipeline
+
+Run `schema_phase3b_config_subpath.sql` once (after the Phase 3A migration). This points `base_models` at its bundled, pre-verified `config.json` (needed for the LoRA conversion step), so preparation never depends on reaching Hugging Face just for architecture metadata.
+
+Trigger it manually from the Actions tab: **"Hoster Prepare Model"**, with the registered model's `name` (not the base model) as input. What it actually does, for real, no stubs:
+
+1. Clones the adapter's GitHub repo, verifies `adapter_config.json` + `adapter_model.safetensors` genuinely exist at the declared subpath.
+2. Clones `llama.cpp` fresh and runs its own official `convert_lora_to_gguf.py` against your real adapter.
+3. Downloads the actual quantized base model GGUF (the same one workers use).
+4. **Test-loads base + converted LoRA together with `llama-cpp-python` and runs one real prompt through it.** This is the step that actually confirms or disproves the one assumption this whole design rested on — whether `lora_path` is really the right parameter for this. If it isn't, this fails here, loudly, with the real exception recorded in `status_detail` — not silently producing a worker that quietly ignores the fine-tune.
+5. Uploads the converted GGUF as a GitHub Release asset (tagged `model-<id>`, so re-preparing after an update replaces the same artifact rather than piling up duplicates).
+6. Marks the model `ready` with the real download URL, or `failed` with a genuine reason — check `GET /models/<name>` afterward either way.
+
+**Deliberately not yet built:** this is manually triggered per model, one at a time. Whether the orchestrator should notice `registered` models and trigger this automatically — and whether `/run-ai` should start requiring a `ready` registered model instead of accepting any `model_name` string — are real next decisions, not implementation details I quietly skipped. Proving this pipeline actually works, end to end, against a real adapter, comes first.
+
 ## Kill switch
 
 Run `schema_phase2d_kill_switch.sql` once (any time after `schema.sql`). This adds a single-row `system_control` table with one `paused` flag, and three endpoints:
