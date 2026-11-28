@@ -247,8 +247,15 @@ def main():
             log(f"NOTE: adapter_config.json declares base '{declared_base}', "
                 f"registered base is '{model['base_model']}' - proceeding, but this is worth checking.")
 
+        config_subpath = base_model.get("config_subpath")
+        if not config_subpath:
+            raise RuntimeError(
+                "base_models.config_subpath is missing or empty for this base model - "
+                "has schema_phase3b_config_subpath.sql been run against this database yet?"
+            )
+
         clone_llamacpp()
-        convert_lora(adapter_dir, base_model["config_subpath"])
+        convert_lora(adapter_dir, config_subpath)
 
         base_gguf_path = download_base_gguf(base_model)
         test_output = test_load(base_gguf_path)
