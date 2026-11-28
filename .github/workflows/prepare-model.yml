@@ -1,0 +1,43 @@
+name: Hoster Prepare Model
+
+# Manually triggered, one registered model at a time, while this
+# pipeline is still being proven. Auto-triggering this (e.g. from the
+# orchestrator, whenever it sees a 'registered' model) is a deliberate
+# later step, not bundled in here - prove the pipeline itself works
+# first, the same way every other piece of this system was proven
+# before being automated.
+
+on:
+  workflow_dispatch:
+    inputs:
+      model_name:
+        description: "The registered model's name (not the base model)"
+        required: true
+        type: string
+
+run-name: "Prepare ${{ inputs.model_name }}"
+
+permissions:
+  contents: write   # to create a release and upload the converted GGUF asset
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r prepare/requirements.txt --break-system-packages
+
+      - name: Run preparation
+        env:
+          TIDB_CONNECTION_STRING: ${{ secrets.TIDB_CONNECTION_STRING }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PREPARE_MODEL_NAME: ${{ inputs.model_name }}
+        run: python prepare/prepare_model.py
