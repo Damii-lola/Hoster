@@ -242,46 +242,41 @@ def main():
         conn = get_connection()
         try:
             pending_jobs, committed_workers = fetch_model_state(conn, model_name)
-        finally:
-            conn.close()
+            committed_count = len(committed_workers)
+            desired = compute_desired(pending_jobs)
 
-        committed_count = len(committed_workers)
-        desired = compute_desired(pending_jobs)
+            print(f"[{model_name}] pending={pending_jobs} committed={committed_count} desired={desired}")
 
-        print(f"[{model_name}] pending={pending_jobs} committed={committed_count} desired={desired}")
+            launched, stopped = 0, 0
+            action = "no_change"
+            detail = ""
 
-        launched, stopped = 0, 0
-        action = "no_change"
-        detail = ""
+            if committed_count < desired:
+                action = "scale_up"
+                to_launch = desired - committed_count
+                detail = f"launching {to_launch} worker(s)"
+                print(f"  {detail}")
+                for _ in range(to_launch):
+                    if launch_worker(conn, model_name):
+                        launched += 1
 
-        if committed_count < desired:
-            action = "scale_up"
-            to_launch = desired - committed_count
-            detail = f"launching {to_launch} worker(s)"
-            print(f"  {detail}")
-            for _ in range(to_launch):
-                if launch_worker(conn, model_name):
-                    launched += 1
+            elif committed_count > desired:
+                action = "scale_down"
+                to_stop = committed_count - desired
+                idle_candidates = [w for w in committed_workers if w["status"] == "ready" and w["current_job_id"] is None]
+                busy_candidates = [w for w in committed_workers if w not in idle_candidates]
+                # Prefer stopping idle workers first; only touch busy ones if we
+                # must, and the existing lease/reclaim system already guarantees
+                # whatever job they're holding survives this safely either way.
+                candidates = (idle_candidates + busy_candidates)[:to_stop]
+                detail = f"stopping {len(candidates)} worker(s) ({len(idle_candidates)} idle available)"
+                print(f"  {detail}")
+                for w in candidates:
+                    if stop_worker(w):
+                        stopped += 1
+            else:
+                detail = "at target, no action needed"
 
-        elif committed_count > desired:
-            action = "scale_down"
-            to_stop = committed_count - desired
-            idle_candidates = [w for w in committed_workers if w["status"] == "ready" and w["current_job_id"] is None]
-            busy_candidates = [w for w in committed_workers if w not in idle_candidates]
-            # Prefer stopping idle workers first; only touch busy ones if we
-            # must, and the existing lease/reclaim system already guarantees
-            # whatever job they're holding survives this safely either way.
-            candidates = (idle_candidates + busy_candidates)[:to_stop]
-            detail = f"stopping {len(candidates)} worker(s) ({len(idle_candidates)} idle available)"
-            print(f"  {detail}")
-            for w in candidates:
-                if stop_worker(w):
-                    stopped += 1
-        else:
-            detail = "at target, no action needed"
-
-        conn = get_connection()
-        try:
             log_decision(conn, model_name, pending_jobs, committed_count, desired, action, launched, stopped, detail)
         finally:
             conn.close()
