@@ -111,8 +111,57 @@ def compute_desired(pending_jobs):
     return min(MAX_WORKERS_PER_MODEL, max(1, math.ceil(pending_jobs / JOBS_PER_WORKER_TARGET)))
 
 
-def launch_worker(model_name):
-    config = MODEL_REGISTRY[model_name]
+def resolve_model_config(conn, model_name):
+    """Where a worker's download info comes from, for any model_name —
+    static base models first (MODEL_REGISTRY), then registered
+    fine-tunes (models + base_models). This is what lets the
+    orchestrator launch a worker for a fine-tune automatically, the
+    same way it already does for the stock base models, with no manual
+    Actions-tab step required."""
+    if model_name in MODEL_REGISTRY:
+        return MODEL_REGISTRY[model_name]
+
+    with conn.cursor() as cur:
+        cur.execute("SELECT base_model, status FROM models WHERE name = %s", (model_name,))
+        model = cur.fetchone()
+    if not model or model["status"] != "ready":
+        return None
+
+    with conn.cursor() as cur:
+        cur.execute("SELECT gguf_repo, gguf_file FROM base_models WHERE name = %s", (model["base_model"],))
+        base = cur.fetchone()
+    if not base:
+        return None
+    return dict(model_repo=base["gguf_repo"], model_file=base["gguf_file"])
+
+
+def fetch_models_needing_preparation(conn):
+    """Models stuck at 'registered' - nobody has told GitHub to prepare
+    them yet. Checked every cycle so registering a model is the only
+    manual step left; everything after that happens on its own."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT name FROM models WHERE status = 'registered' LIMIT 5")
+        return [r["name"] for r in cur.fetchall()]
+
+
+def trigger_preparation(model_name):
+    resp = requests.post(
+        f"{API_BASE}/actions/workflows/prepare-model.yml/dispatches",
+        headers=GH_HEADERS,
+        json={"ref": "main", "inputs": {"model_name": model_name}},
+        timeout=15,
+    )
+    ok = resp.status_code == 204
+    print(f"  trigger preparation for '{model_name}': HTTP {resp.status_code} {'OK' if ok else resp.text[:200]}")
+    return ok
+
+
+def launch_worker(conn, model_name):
+    config = resolve_model_config(conn, model_name)
+    if config is None:
+        print(f"  cannot launch '{model_name}': not a known base model, and not a "
+              f"'ready' registered fine-tune (still preparing, or preparation failed)")
+        return None
     worker_id = f"{AUTO_WORKER_PREFIX}{uuid.uuid4().hex[:10]}"
     resp = requests.post(
         f"{API_BASE}/actions/workflows/orchestrated-worker.yml/dispatches",
@@ -175,19 +224,21 @@ def main():
             print(f"Kill switch is engaged ({reason or 'no reason given'}) — "
                   f"orchestrator doing nothing this cycle.")
             return
+        needing_prep = fetch_models_needing_preparation(conn)
         models = fetch_relevant_models(conn)
     finally:
         conn.close()
+
+    if needing_prep:
+        print(f"Models awaiting preparation: {needing_prep}")
+        for name in needing_prep:
+            trigger_preparation(name)
 
     if not models:
         print("No models with pending jobs or active auto-workers this cycle — nothing to do.")
         return
 
     for model_name in sorted(models):
-        if model_name not in MODEL_REGISTRY:
-            print(f"[{model_name}] has demand but no MODEL_REGISTRY entry — add one to orchestrate it. Skipping.")
-            continue
-
         conn = get_connection()
         try:
             pending_jobs, committed_workers = fetch_model_state(conn, model_name)
@@ -209,7 +260,7 @@ def main():
             detail = f"launching {to_launch} worker(s)"
             print(f"  {detail}")
             for _ in range(to_launch):
-                if launch_worker(model_name):
+                if launch_worker(conn, model_name):
                     launched += 1
 
         elif committed_count > desired:
