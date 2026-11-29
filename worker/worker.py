@@ -30,6 +30,7 @@ Optional:
 
 import os
 import sys
+import json
 import time
 import uuid
 import signal
@@ -129,18 +130,52 @@ def download_model():
     return path, download_seconds, cache_hit
 
 
-def load_model(path):
+def _fetch_registered_model(conn, name):
+    """If MODEL_NAME is a registered fine-tune (not a raw base model
+    string), this returns its row - including lora_gguf_url, once
+    preparation has made it 'ready'. If MODEL_NAME doesn't match any
+    registered model, this returns None and the worker behaves exactly
+    as it always has: a plain base model, no LoRA, fully backward
+    compatible with every worker launched before this existed."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT * FROM models WHERE name = %s", (name,))
+        return cur.fetchone()
+
+
+def download_lora(lora_gguf_url):
+    """Registered fine-tune artifacts live as public GitHub Release
+    assets (see prepare/prepare_model.py) - a plain HTTPS download,
+    no auth needed since the repo is public."""
+    import requests
+
+    local_path = "/tmp/worker_lora_adapter.gguf"
+    print(f"[{WORKER_ID}] downloading LoRA adapter from {lora_gguf_url} ...", flush=True)
+    t0 = time.time()
+    resp = requests.get(lora_gguf_url, stream=True, timeout=120)
+    resp.raise_for_status()
+    with open(local_path, "wb") as f:
+        for chunk in resp.iter_content(chunk_size=1 << 20):
+            f.write(chunk)
+    print(f"[{WORKER_ID}] LoRA adapter downloaded ({time.time() - t0:.1f}s)", flush=True)
+    return local_path
+
+
+def load_model(path, lora_path=None):
     from llama_cpp import Llama
 
-    print(f"[{WORKER_ID}] loading model with {CPU_COUNT} threads ...", flush=True)
+    print(f"[{WORKER_ID}] loading model with {CPU_COUNT} threads"
+          f"{' + LoRA adapter' if lora_path else ''} ...", flush=True)
     t0 = time.time()
-    llm = Llama(
+    kwargs = dict(
         model_path=path,
         n_ctx=4096,
         n_threads=CPU_COUNT,
         n_threads_batch=CPU_COUNT,
         verbose=False,
     )
+    if lora_path:
+        kwargs["lora_path"] = lora_path
+    llm = Llama(**kwargs)
     load_seconds = time.time() - t0
     print(f"[{WORKER_ID}] model loaded ({load_seconds:.1f}s)", flush=True)
     return llm, load_seconds
@@ -334,13 +369,34 @@ def _fetch_job_details(conn, job_id):
         return cur.fetchone()
 
 
-def run_inference(llm, prompt_text, max_tokens):
+def build_messages(raw_input):
+    """A job's stored `input` is either a plain string (single-turn,
+    original behavior - wrapped as one user message) or a JSON-encoded
+    list of {role, content} turns (multi-turn conversation, sent by the
+    chat interface). Try the structured form first; any string that
+    isn't valid JSON, or doesn't look like a real messages list, falls
+    straight back to the original single-message behavior - so nothing
+    that worked before this existed can break."""
+    stripped = raw_input.strip()
+    if stripped.startswith("["):
+        try:
+            parsed = json.loads(stripped)
+            if isinstance(parsed, list) and all(
+                isinstance(m, dict) and "role" in m and "content" in m for m in parsed
+            ):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+    return [{"role": "user", "content": raw_input}]
+
+
+def run_inference(llm, raw_input, max_tokens):
     """Runs one inference call and measures it. peak_rss is the whole
     process's peak resident memory at this moment (dominated by the
     loaded model weights) — it's not isolated to this one job, since a
     long-lived worker process can't cleanly separate memory use between
     requests. Treat it as a per-worker ceiling, not a per-job cost."""
-    messages = [{"role": "user", "content": prompt_text}]
+    messages = build_messages(raw_input)
 
     wall_start = time.time()
     cpu_start = time.process_time()
@@ -359,7 +415,7 @@ def run_inference(llm, prompt_text, max_tokens):
         cpu_seconds=round(cpu_elapsed, 3),
         cpu_utilization_pct=round(cpu_utilization_pct, 1),
         peak_rss_mb=round(peak_rss_mb, 1),
-        input_chars=len(prompt_text),
+        input_chars=len(raw_input),
         output_chars=len(result_text),
     )
     return result_text, metrics
@@ -421,10 +477,28 @@ def main():
     _run(_register_worker)
     run_id = _run(_start_worker_run)
 
+    # If MODEL_NAME is a registered fine-tune, resolve its LoRA and
+    # refuse to serve it unless preparation genuinely finished — a
+    # worker should never silently serve an incomplete or failed
+    # fine-tune as if it were the plain base model.
+    registered_model = _run(_fetch_registered_model, MODEL_NAME)
+    lora_path = None
+    if registered_model:
+        if registered_model["status"] != "ready":
+            print(f"[{WORKER_ID}] FATAL: '{MODEL_NAME}' is registered but status is "
+                  f"'{registered_model['status']}', not 'ready' — refusing to start. "
+                  f"(detail: {registered_model['status_detail']})", flush=True)
+            sys.exit(1)
+        if not registered_model["lora_gguf_url"]:
+            print(f"[{WORKER_ID}] FATAL: '{MODEL_NAME}' is 'ready' but has no lora_gguf_url "
+                  f"on record — refusing to start.", flush=True)
+            sys.exit(1)
+        lora_path = download_lora(registered_model["lora_gguf_url"])
+
     # No DB connection is held open across this step on purpose — it can
     # take a long time, and a connection left idle that long gets dropped.
     model_path, download_seconds, cache_hit = download_model()
-    llm, load_seconds = load_model(model_path)
+    llm, load_seconds = load_model(model_path, lora_path=lora_path)
     _run(_update_worker_run_startup, run_id, download_seconds, load_seconds, cache_hit)
 
     _run(_set_worker_status, "ready", None)

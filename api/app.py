@@ -2,7 +2,9 @@
 Hoster public API (deploy this on Render).
 
 Endpoints:
-    POST /run-ai     { "model_name": "...", "input": "...", "max_tokens": 300 }  -> { "job_id": "..." }
+    POST /run-ai     { "model_name": "...", "input": "...", "max_tokens": 300 }
+                 or  { "model_name": "...", "messages": [{"role":"user","content":"..."}, ...], "max_tokens": 300 }
+                                                               -> { "job_id": "..." }
     GET  /result/<job_id>                                     -> { "status": ..., "result": ..., metrics... }
     GET  /health                                               -> { "ok": true, "workers_ready": N }
     GET  /metrics                                              -> aggregate benchmark stats (Phase 2A)
@@ -16,10 +18,18 @@ much the model is allowed to generate. Less generation is the single
 biggest lever over response time on CPU — bigger than any of the
 infra-side optimizations — so callers who want a fast reply should pass
 a small value (e.g. 60-100) rather than relying on the server default.
+
+`messages` (a full conversation so far, each item {"role", "content"}
+with role one of system/user/assistant) is how a real back-and-forth
+chat is supported — the worker passes it straight through to the
+model's native chat format, carrying prior turns with it. `input` (a
+single plain string) still works exactly as it always has, for simple
+one-off calls that don't need conversation history.
 """
 
 import os
 import sys
+import json
 import uuid
 
 from flask import Flask, jsonify, request
@@ -29,9 +39,30 @@ from db import get_connection  # noqa: E402
 
 app = Flask(__name__)
 
+# CORS: this API is meant to be called directly from a browser page
+# (the chat interface), which lives on a different origin — without
+# these headers, browsers block the request before it ever reaches
+# this server, regardless of anything server-side logic does.
+# Wide open on purpose: this API has no auth yet (a known, documented
+# limitation from earlier phases), so there's no per-origin trust
+# boundary to protect here that these headers would weaken further.
+@app.after_request
+def add_cors_headers(response):
+    response.headers["Access-Control-Allow-Origin"] = "*"
+    response.headers["Access-Control-Allow-Methods"] = "GET, POST, PATCH, DELETE, OPTIONS"
+    response.headers["Access-Control-Allow-Headers"] = "Content-Type"
+    return response
+
+
+@app.route("/<path:_any>", methods=["OPTIONS"])
+def cors_preflight(_any):
+    return "", 204
+
+
 MAX_INPUT_CHARS = 8000  # keep a single job from eating a worker's whole lifetime
 MAX_TOKENS_CEILING = 2048  # hard cap regardless of what a caller asks for
 DEFAULT_MAX_TOKENS = 300
+VALID_ROLES = ("system", "user", "assistant")
 
 
 @app.post("/run-ai")
@@ -39,10 +70,23 @@ def run_ai():
     body = request.get_json(silent=True) or {}
     model_name = body.get("model_name")
     input_text = body.get("input")
+    messages = body.get("messages")
     max_tokens = body.get("max_tokens", DEFAULT_MAX_TOKENS)
 
-    if not model_name or not input_text:
-        return jsonify(error="model_name and input are required"), 400
+    if not model_name:
+        return jsonify(error="model_name is required"), 400
+    if not input_text and not messages:
+        return jsonify(error="either input (a string) or messages (a list) is required"), 400
+    if messages is not None:
+        if not isinstance(messages, list) or not messages:
+            return jsonify(error="messages must be a non-empty list"), 400
+        for m in messages:
+            if not isinstance(m, dict) or "role" not in m or "content" not in m:
+                return jsonify(error='each message must be {"role": ..., "content": ...}'), 400
+            if m["role"] not in VALID_ROLES:
+                return jsonify(error=f"role must be one of {VALID_ROLES}"), 400
+        input_text = json.dumps(messages)
+
     if len(input_text) > MAX_INPUT_CHARS:
         return jsonify(error=f"input too long (max {MAX_INPUT_CHARS} chars)"), 400
     if not isinstance(max_tokens, int) or not (1 <= max_tokens <= MAX_TOKENS_CEILING):
